@@ -8,6 +8,15 @@
 const STORAGE_KEY_ITEMS = 'smart_grocery_items_v2';
 const STORAGE_KEY_CURRENCY = 'smart_grocery_currency_v2';
 const STORAGE_KEY_LANGUAGE = 'smart_grocery_lang_v2';
+const STORAGE_KEY_SYNC_TOKEN = 'smart_grocery_sync_token_v2';
+
+// Cloud Sync State (Telegram Mini App or /web magic link)
+const cloudAuth = {
+  initData: null,
+  syncToken: null,
+};
+const itemPatchTimers = new Map();
+const pendingItemPatches = new Map();
 
 // Supported currencies
 const CURRENCIES = {
@@ -420,12 +429,146 @@ const modalConfirmBtn = document.getElementById('modalConfirmBtn');
 let pendingModalAction = null;
 let reorderTimeout = null;
 
+const cloudSyncBadge = document.getElementById('cloudSyncBadge');
+
 // Initialize
 function init() {
+  initCloudContext();
   loadFromStorage();
   setupEventListeners();
   applyTranslations();
   render();
+
+  if (isCloudMode()) {
+    if (cloudSyncBadge) cloudSyncBadge.classList.remove('hidden');
+    syncLoadItems();
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        syncLoadItems();
+      }
+    });
+  }
+}
+
+// Cloud Sync helpers (Telegram Mini App + /web sync link)
+function initCloudContext() {
+  try {
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg && tg.initData) {
+      cloudAuth.initData = tg.initData;
+      tg.ready();
+      tg.expand();
+    }
+  } catch (err) {
+    console.warn('Telegram WebApp init skipped:', err);
+  }
+
+  try {
+    const url = new URL(window.location.href);
+    const urlSync = url.searchParams.get('sync');
+    if (urlSync) {
+      localStorage.setItem(STORAGE_KEY_SYNC_TOKEN, urlSync);
+      url.searchParams.delete('sync');
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    }
+    cloudAuth.syncToken = localStorage.getItem(STORAGE_KEY_SYNC_TOKEN);
+  } catch (err) {
+    console.warn('Sync token read failed:', err);
+  }
+}
+
+function isCloudMode() {
+  return Boolean(cloudAuth.initData || cloudAuth.syncToken);
+}
+
+function getAuthHeaders() {
+  const headers = { 'Content-Type': 'application/json' };
+  if (cloudAuth.initData) headers['X-Telegram-Init-Data'] = cloudAuth.initData;
+  if (cloudAuth.syncToken) headers['X-Web-Sync-Token'] = cloudAuth.syncToken;
+  return headers;
+}
+
+async function cloudFetch(url, options = {}) {
+  const res = await fetch(url, {
+    ...options,
+    headers: { ...getAuthHeaders(), ...(options.headers || {}) },
+  });
+  if (!res.ok) {
+    if (res.status === 401 && cloudAuth.syncToken && !cloudAuth.initData) {
+      // Invalidated sync token; fall back to local mode cleanly
+      localStorage.removeItem(STORAGE_KEY_SYNC_TOKEN);
+      cloudAuth.syncToken = null;
+      if (cloudSyncBadge) cloudSyncBadge.classList.add('hidden');
+    }
+    throw new Error(`API error ${res.status}`);
+  }
+  return res.json();
+}
+
+async function syncLoadItems() {
+  if (!isCloudMode()) return;
+  try {
+    const data = await cloudFetch('/api/items');
+    if (Array.isArray(data.items)) {
+      const pending = data.items.filter(i => !i.inCart);
+      const inCart = data.items.filter(i => i.inCart);
+      state.items = [...pending, ...inCart];
+      saveToStorage();
+      render();
+    }
+  } catch (err) {
+    console.error('Cloud sync load failed:', err);
+  }
+}
+
+function cloudCreateItem(item) {
+  if (!isCloudMode()) return;
+  cloudFetch('/api/items', {
+    method: 'POST',
+    body: JSON.stringify(item),
+  }).catch(err => console.error('Cloud create failed:', err));
+}
+
+function cloudUpdateItem(itemId, patch, debounce = false) {
+  if (!isCloudMode()) return;
+  const merged = { ...(pendingItemPatches.get(itemId) || {}), ...patch };
+  pendingItemPatches.set(itemId, merged);
+
+  if (itemPatchTimers.has(itemId)) {
+    clearTimeout(itemPatchTimers.get(itemId));
+  }
+
+  const flush = () => {
+    itemPatchTimers.delete(itemId);
+    const payload = pendingItemPatches.get(itemId);
+    pendingItemPatches.delete(itemId);
+    if (!payload) return;
+    cloudFetch('/api/items', {
+      method: 'PATCH',
+      body: JSON.stringify({ id: itemId, ...payload }),
+    }).catch(err => console.error('Cloud update failed:', err));
+  };
+
+  if (debounce) {
+    itemPatchTimers.set(itemId, setTimeout(flush, 350));
+  } else {
+    flush();
+  }
+}
+
+function cloudDeleteItem(itemId) {
+  if (!isCloudMode()) return;
+  cloudFetch(`/api/items?id=${encodeURIComponent(itemId)}`, {
+    method: 'DELETE',
+  }).catch(err => console.error('Cloud delete failed:', err));
+}
+
+function cloudBulkAction(action, extra = {}) {
+  if (!isCloudMode()) return;
+  cloudFetch('/api/items', {
+    method: 'POST',
+    body: JSON.stringify({ action, ...extra }),
+  }).catch(err => console.error(`Cloud action ${action} failed:`, err));
 }
 
 // Storage helpers
@@ -459,7 +602,7 @@ function loadFromStorage() {
       const pending = state.items.filter(i => !i.inCart);
       const inCart = state.items.filter(i => i.inCart);
       state.items = [...pending, ...inCart];
-    } else {
+    } else if (!isCloudMode()) {
       // First visit: prefill with friendly realistic samples for active language
       const samples = SAMPLE_ITEMS_BY_LANG[state.language] || SAMPLE_ITEMS_BY_LANG['ru'];
       state.items = JSON.parse(JSON.stringify(samples));
@@ -664,6 +807,7 @@ function setupEventListeners() {
 
     state.items.unshift(newItem);
     saveToStorage();
+    cloudCreateItem(newItem);
 
     // Reset form
     planName.value = '';
@@ -701,6 +845,7 @@ function setupEventListeners() {
     // Since it's in the cart, place it at the bottom with in-cart items
     state.items.push(newItem);
     saveToStorage();
+    cloudCreateItem(newItem);
 
     // Reset store form
     storeName.value = '';
@@ -724,8 +869,13 @@ function setupEventListeners() {
   // Sample Load Button (loads samples in current language)
   btnLoadSample.addEventListener('click', () => {
     const samples = SAMPLE_ITEMS_BY_LANG[state.language] || SAMPLE_ITEMS_BY_LANG['ru'];
-    state.items = JSON.parse(JSON.stringify(samples));
+    state.items = samples.map((s, idx) => ({
+      ...s,
+      id: 'item_' + Date.now() + '_' + idx + '_' + Math.random().toString(36).substr(2, 5),
+      createdAt: Date.now() - (samples.length - idx) * 1000,
+    }));
     saveToStorage();
+    cloudBulkAction('load_samples', { items: state.items });
     render();
   });
 
@@ -741,6 +891,7 @@ function setupEventListeners() {
           price: null
         }));
         saveToStorage();
+        cloudBulkAction('reset_prices');
         render();
       }
     );
@@ -754,6 +905,7 @@ function setupEventListeners() {
       () => {
         state.items = [];
         saveToStorage();
+        cloudBulkAction('clear_all');
         render();
       }
     );
@@ -882,6 +1034,7 @@ function setupItemDelegation() {
       }
 
       saveToStorage();
+      cloudUpdateItem(itemId, { inCart: isChecked });
 
       // Smooth delay so the user sees the checkmark animation before it moves to the bottom
       clearTimeout(reorderTimeout);
@@ -894,6 +1047,7 @@ function setupItemDelegation() {
     if (target.classList.contains('item-unit-select')) {
       item.unit = target.value;
       saveToStorage();
+      cloudUpdateItem(itemId, { unit: item.unit });
       renderSummary();
       updateItemSubtotalDisplay(card, item);
       return;
@@ -913,6 +1067,7 @@ function setupItemDelegation() {
     if (target.classList.contains('item-price-input')) {
       item.price = target.value;
       saveToStorage();
+      cloudUpdateItem(itemId, { price: item.price }, true);
       renderSummary();
       updateItemSubtotalDisplay(card, item);
       return;
@@ -922,6 +1077,7 @@ function setupItemDelegation() {
     if (target.classList.contains('item-qty-input')) {
       item.quantity = target.value;
       saveToStorage();
+      cloudUpdateItem(itemId, { quantity: item.quantity }, true);
       renderSummary();
       updateItemSubtotalDisplay(card, item);
       return;
@@ -931,6 +1087,7 @@ function setupItemDelegation() {
     if (target.classList.contains('item-name-input')) {
       item.name = target.value;
       saveToStorage();
+      cloudUpdateItem(itemId, { name: item.name }, true);
       return;
     }
   });
@@ -949,6 +1106,7 @@ function setupItemDelegation() {
     if (btn.classList.contains('btn-delete-item')) {
       state.items = state.items.filter(i => i.id !== itemId);
       saveToStorage();
+      cloudDeleteItem(itemId);
       render();
       return;
     }
@@ -960,6 +1118,7 @@ function setupItemDelegation() {
       const qtyInput = card.querySelector('.item-qty-input');
       if (qtyInput) qtyInput.value = item.quantity;
       saveToStorage();
+      cloudUpdateItem(itemId, { quantity: item.quantity }, true);
       renderSummary();
       updateItemSubtotalDisplay(card, item);
       return;
@@ -974,6 +1133,7 @@ function setupItemDelegation() {
         const qtyInput = card.querySelector('.item-qty-input');
         if (qtyInput) qtyInput.value = item.quantity;
         saveToStorage();
+        cloudUpdateItem(itemId, { quantity: item.quantity }, true);
         renderSummary();
         updateItemSubtotalDisplay(card, item);
       }
@@ -985,6 +1145,7 @@ function setupItemDelegation() {
       if (item.pricingMode !== 'unit') {
         item.pricingMode = 'unit';
         saveToStorage();
+        cloudUpdateItem(itemId, { pricingMode: 'unit' });
         updateModeToggleUI(card, 'unit');
         renderSummary();
         updateItemSubtotalDisplay(card, item);
@@ -997,6 +1158,7 @@ function setupItemDelegation() {
       if (item.pricingMode !== 'total') {
         item.pricingMode = 'total';
         saveToStorage();
+        cloudUpdateItem(itemId, { pricingMode: 'total' });
         updateModeToggleUI(card, 'total');
         renderSummary();
         updateItemSubtotalDisplay(card, item);
@@ -1008,6 +1170,7 @@ function setupItemDelegation() {
     if (btn.classList.contains('btn-switch-to-total')) {
       item.pricingMode = 'total';
       saveToStorage();
+      cloudUpdateItem(itemId, { pricingMode: 'total' });
       updateModeToggleUI(card, 'total');
       renderSummary();
       updateItemSubtotalDisplay(card, item);

@@ -11,6 +11,9 @@
   <meta name="apple-mobile-web-app-title" content="Мой Чек">
   <meta name="theme-color" content="#4f46e5">
 
+  <!-- Telegram Mini App SDK -->
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+
   <!-- Tailwind CSS via CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
@@ -49,7 +52,10 @@
           </svg>
         </div>
         <div class="truncate">
-          <h1 id="appTitle" class="font-bold text-slate-900 text-base sm:text-lg leading-tight truncate">Мой Чек</h1>
+          <div class="flex items-center gap-1.5">
+            <h1 id="appTitle" class="font-bold text-slate-900 text-base sm:text-lg leading-tight truncate">Мой Чек</h1>
+            <span id="cloudSyncBadge" class="hidden text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">TG Sync</span>
+          </div>
           <p id="appSubtitle" class="text-[11px] sm:text-xs text-slate-500 font-medium truncate">Контроль расходов в магазине</p>
         </div>
       </div>
